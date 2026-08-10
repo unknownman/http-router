@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Routing;
 
+use App\Http\MiddlewareInterface;
 use App\Http\Request;
 use App\Http\Response;
 use InvalidArgumentException;
@@ -11,20 +12,20 @@ use ReflectionClass;
 
 class Router
 {
-    /** @var array<string, array<string, array|callable>> */
+    /** @var array<string, array<string, Route>> */
     private array $staticRoutes = [];
 
-    /** @var array<string, array<int, array{pattern: string, params: list<string>, handler: array|callable}>> */
+    /** @var array<string, array<int, array{route: Route, pattern: string, params: list<string>}>> */
     private array $dynamicRoutes = [];
 
-    public function get(string $path, array|callable $handler): void
+    public function get(string $path, array|callable $handler): Route
     {
-        $this->addRoute('GET', $path, $handler);
+        return $this->addRoute('GET', $path, $handler);
     }
 
-    public function post(string $path, array|callable $handler): void
+    public function post(string $path, array|callable $handler): Route
     {
-        $this->addRoute('POST', $path, $handler);
+        return $this->addRoute('POST', $path, $handler);
     }
 
     public function dispatch(Request $request): Response
@@ -33,7 +34,7 @@ class Router
         $method = $request->getMethod();
 
         if (isset($this->staticRoutes[$method][$path])) {
-            return $this->handle($this->staticRoutes[$method][$path], $request);
+            return $this->dispatchRoute($this->staticRoutes[$method][$path], $request);
         }
 
         if (isset($this->dynamicRoutes[$method])) {
@@ -47,27 +48,31 @@ class Router
                     $params[] = $matches[$index + 1];
                 }
 
-                return $this->handle($route['handler'], $request, $params);
+                return $this->dispatchRoute($route['route'], $request, $params);
             }
         }
 
         return new Response(404, [], '404 Not Found');
     }
 
-    private function addRoute(string $method, string $path, array|callable $handler): void
+    private function addRoute(string $method, string $path, array|callable $handler): Route
     {
+        $route = new Route($method, $path, $handler);
+
         if (str_contains($path, '{')) {
             [$pattern, $params] = $this->compilePattern($path);
             $this->dynamicRoutes[$method][] = [
+                'route' => $route,
                 'pattern' => $pattern,
                 'params' => $params,
-                'handler' => $handler,
             ];
 
-            return;
+            return $route;
         }
 
-        $this->staticRoutes[$method][$path] = $handler;
+        $this->staticRoutes[$method][$path] = $route;
+
+        return $route;
     }
 
     /**
@@ -93,19 +98,61 @@ class Router
     /**
      * @param list<string> $params
      */
-    private function handle(array|callable $handler, Request $request, array $params = []): Response
+    private function dispatchRoute(Route $route, Request $request, array $params = []): Response
+    {
+        $core = function (Request $req) use ($route, $params): Response {
+            $result = $this->invokeHandler($route->getHandler(), $req, $params);
+
+            if ($result instanceof Response) {
+                return $result;
+            }
+
+            return new Response(200, [], (string) $result);
+        };
+
+        $pipeline = $core;
+        foreach (array_reverse($this->resolveMiddlewares($route->getMiddlewares())) as $middleware) {
+            $pipeline = fn (Request $req): Response => $middleware->process($req, $pipeline);
+        }
+
+        return $pipeline($request);
+    }
+
+    /**
+     * @param array<int, string|MiddlewareInterface> $middlewares
+     * @return array<int, MiddlewareInterface>
+     */
+    private function resolveMiddlewares(array $middlewares): array
+    {
+        return array_map(function (string|MiddlewareInterface $middleware): MiddlewareInterface {
+            if ($middleware instanceof MiddlewareInterface) {
+                return $middleware;
+            }
+
+            if (!class_exists($middleware)) {
+                throw new InvalidArgumentException(sprintf('Middleware class "%s" does not exist.', $middleware));
+            }
+
+            $reflection = new ReflectionClass($middleware);
+
+            if (!$reflection->implementsInterface(MiddlewareInterface::class)) {
+                throw new InvalidArgumentException(sprintf('Class "%s" does not implement MiddlewareInterface.', $middleware));
+            }
+
+            return $reflection->newInstance();
+        }, $middlewares);
+    }
+
+    /**
+     * @param list<string> $params
+     */
+    private function invokeHandler(array|callable $handler, Request $request, array $params): mixed
     {
         if (is_array($handler)) {
-            $result = $this->invokeController($handler, $request, $params);
-        } else {
-            $result = $handler($request, ...$params);
+            return $this->invokeController($handler, $request, $params);
         }
 
-        if ($result instanceof Response) {
-            return $result;
-        }
-
-        return new Response(200, [], (string) $result);
+        return $handler($request, ...$params);
     }
 
     /**

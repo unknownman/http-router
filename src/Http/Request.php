@@ -10,6 +10,7 @@ class Request
     public string $uri;
     public array $queryParams;
     public array $postData;
+    public array $attributes = [];
 
     public function __construct(
         string $method,
@@ -53,5 +54,15 @@ class Request
     public function getPostData(): array
     {
         return $this->postData;
+    }
+
+    public function setAttribute(string $key, mixed $value): void
+    {
+        $this->attributes[$key] = $value;
+    }
+
+    public function getAttribute(string $key, mixed $default = null): mixed
+    {
+        return $this->attributes[$key] ?? $default;
     }
 }

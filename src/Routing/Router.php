@@ -4,21 +4,43 @@ declare(strict_types=1);
 
 namespace App\Routing;
 
+use App\Container\ContainerInterface;
 use App\Http\MiddlewareInterface;
 use App\Http\Request;
 use App\Http\Response;
 use App\Routing\Exceptions\MethodNotAllowedException;
 use App\Routing\Exceptions\RouteNotFoundException;
+use App\Routing\Trie\RouteTree;
 use InvalidArgumentException;
 use ReflectionClass;
 
 class Router
 {
     /** @var array<string, array<string, Route>> */
-    private array $staticRoutes = [];
+    private array $staticLookup = [];
 
-    /** @var array<string, array<int, array{route: Route, pattern: string, params: list<string>}>> */
-    private array $dynamicRoutes = [];
+    /** @var array<string, Route> */
+    private array $namedRoutes = [];
+
+    /**
+     * @var list<array{prefix: string, middlewares: list<string|MiddlewareInterface>}>
+     */
+    private array $groupStack = [];
+
+    private RouteTree $routeTree;
+
+    private ?ContainerInterface $container;
+
+    public function __construct(?ContainerInterface $container = null)
+    {
+        $this->container = $container;
+        $this->routeTree = new RouteTree();
+    }
+
+    public function setContainer(ContainerInterface $container): void
+    {
+        $this->container = $container;
+    }
 
     public function get(string $path, array|callable $handler): Route
     {
@@ -30,32 +52,75 @@ class Router
         return $this->addRoute('POST', $path, $handler);
     }
 
+    /**
+     * Registers a group of routes sharing a prefix and/or middlewares.
+     *
+     * @param array{prefix?: string, middleware?: string|MiddlewareInterface|list<string|MiddlewareInterface>}|string $attributes
+     */
+    public function group(array|string $attributes, callable $callback): void
+    {
+        if (is_string($attributes)) {
+            $attributes = ['prefix' => $attributes];
+        }
+
+        $prefix = $attributes['prefix'] ?? '';
+        $middlewares = $attributes['middleware'] ?? $attributes['middlewares'] ?? [];
+        $middlewares = is_array($middlewares) ? $middlewares : [$middlewares];
+
+        $this->groupStack[] = ['prefix' => trim($prefix, '/'), 'middlewares' => $middlewares];
+
+        try {
+            $callback($this);
+        } finally {
+            array_pop($this->groupStack);
+        }
+    }
+
+    /**
+     * Generates the URL path for a named route, substituting parameters.
+     *
+     * @param array<string, string|int|float> $params
+     */
+    public function generate(string $name, array $params = []): string
+    {
+        $route = $this->namedRoutes[$name] ?? null;
+
+        if ($route === null) {
+            throw new InvalidArgumentException(sprintf('Named route "%s" does not exist.', $name));
+        }
+
+        $path = preg_replace_callback(
+            '/\{([a-zA-Z_][a-zA-Z0-9_]*)(?::[^{}]*)?\}/',
+            function (array $matches) use ($name, $params): string {
+                $paramName = $matches[1];
+
+                if (!array_key_exists($paramName, $params)) {
+                    throw new InvalidArgumentException(sprintf('Missing parameter "%s" for named route "%s".', $paramName, $name));
+                }
+
+                return (string) $params[$paramName];
+            },
+            $route->getPath()
+        );
+
+        return $path;
+    }
+
     public function dispatch(Request $request): Response
     {
         $path = $request->getUri();
         $method = $request->getMethod();
 
-        if (isset($this->staticRoutes[$method][$path])) {
-            return $this->dispatchRoute($this->staticRoutes[$method][$path], $request);
+        if (isset($this->staticLookup[$method][$path])) {
+            return $this->dispatchRoute($this->staticLookup[$method][$path], $request);
         }
 
-        if (isset($this->dynamicRoutes[$method])) {
-            foreach ($this->dynamicRoutes[$method] as $route) {
-                if (preg_match($route['pattern'], $path, $matches) !== 1) {
-                    continue;
-                }
-
-                $params = [];
-                foreach ($route['params'] as $index => $name) {
-                    $params[] = $matches[$index + 1];
-                }
-
-                return $this->dispatchRoute($route['route'], $request, $params);
-            }
+        $match = $this->routeTree->match($method, $path);
+        if ($match !== null) {
+            return $this->dispatchRoute($match['route'], $request, $match['params']);
         }
 
-        $allowedMethods = $this->resolveAllowedMethods($path);
-
+        $allowedMethods = $this->routeTree->allowedMethods($path);
         if ($allowedMethods !== []) {
             throw new MethodNotAllowedException($path, $allowedMethods);
         }
@@ -63,70 +128,58 @@ class Router
         throw new RouteNotFoundException($path);
     }
 
-    /**
-     * @return list<string>
-     */
-    private function resolveAllowedMethods(string $path): array
-    {
-        $allowed = [];
-
-        foreach ($this->staticRoutes as $method => $routes) {
-            if (isset($routes[$path])) {
-                $allowed[] = $method;
-            }
-        }
-
-        foreach ($this->dynamicRoutes as $method => $routes) {
-            foreach ($routes as $route) {
-                if (preg_match($route['pattern'], $path) === 1) {
-                    $allowed[] = $method;
-
-                    break;
-                }
-            }
-        }
-
-        return array_values(array_unique($allowed));
-    }
-
     private function addRoute(string $method, string $path, array|callable $handler): Route
     {
+        $path = $this->mergeGroupPath($path);
         $route = new Route($method, $path, $handler);
 
-        if (str_contains($path, '{')) {
-            [$pattern, $params] = $this->compilePattern($path);
-            $this->dynamicRoutes[$method][] = [
-                'route' => $route,
-                'pattern' => $pattern,
-                'params' => $params,
-            ];
-
-            return $route;
+        $inheritedMiddlewares = $this->collectGroupMiddlewares();
+        if ($inheritedMiddlewares !== []) {
+            $route->middleware(...$inheritedMiddlewares);
         }
 
-        $this->staticRoutes[$method][$path] = $route;
+        $route->registerNameListener(function (string $name, Route $route): void {
+            $this->namedRoutes[$name] = $route;
+        });
+
+        $this->routeTree->addRoute($method, $path, $route);
+
+        if (!str_contains($path, '{')) {
+            $this->staticLookup[$method][$path] = $route;
+        }
 
         return $route;
     }
 
-    /**
-     * @return array{0: string, 1: list<string>}
-     */
-    private function compilePattern(string $path): array
+    private function mergeGroupPath(string $path): string
     {
-        $params = [];
-        $quoted = preg_quote($path, '#');
-        $pattern = preg_replace_callback(
-            '/\\\\\{([a-zA-Z_][a-zA-Z0-9_]*)\\\\\}/',
-            function (array $matches) use (&$params): string {
-                $params[] = $matches[1];
+        $segments = [];
 
-                return '([^/]+)';
-            },
-            $quoted
-        );
+        foreach ($this->groupStack as $group) {
+            if ($group['prefix'] !== '') {
+                $segments[] = trim($group['prefix'], '/');
+            }
+        }
 
-        return ['#^' . $pattern . '$#', $params];
+        $segments[] = trim($path, '/');
+
+        return '/' . implode('/', $segments);
+    }
+
+    /**
+     * @return list<string|MiddlewareInterface>
+     */
+    private function collectGroupMiddlewares(): array
+    {
+        $middlewares = [];
+
+        foreach ($this->groupStack as $group) {
+            foreach ($group['middlewares'] as $middleware) {
+                $middlewares[] = $middleware;
+            }
+        }
+
+        return $middlewares;
     }
 
     /**
@@ -212,8 +265,24 @@ class Router
             throw new InvalidArgumentException(sprintf('Method "%s" on controller "%s" is not public.', $action, $controllerClass));
         }
 
-        $controller = $reflection->newInstance();
+        $controller = $this->resolveController($controllerClass, $reflection);
 
         return $controller->{$action}($request, ...$params);
+    }
+
+    /**
+     * @param class-string $controllerClass
+     */
+    private function resolveController(string $controllerClass, ReflectionClass $reflection): object
+    {
+        if ($this->container !== null && $this->container->has($controllerClass)) {
+            $controller = $this->container->get($controllerClass);
+
+            if (is_object($controller) && $controller instanceof $controllerClass) {
+                return $controller;
+            }
+        }
+
+        return $reflection->newInstance();
     }
 }

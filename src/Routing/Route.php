@@ -17,6 +17,11 @@ final class Route
     /** @var array<int, string|MiddlewareInterface> */
     private array $middlewares = [];
 
+    private ?string $name = null;
+
+    /** @var \Closure|null */
+    private $nameListener = null;
+
     /**
      * @param array|callable $handler
      */
@@ -40,6 +45,35 @@ final class Route
     public function getHandler(): array|callable
     {
         return $this->handler;
+    }
+
+    /**
+     * Assigns a unique name used for URL generation.
+     */
+    public function name(string $name): self
+    {
+        $this->name = $name;
+
+        if ($this->nameListener !== null) {
+            ($this->nameListener)($name, $this);
+        }
+
+        return $this;
+    }
+
+    public function getName(): ?string
+    {
+        return $this->name;
+    }
+
+    /**
+     * Registers a callback invoked whenever the route receives a name.
+     *
+     * @param \Closure(string, Route): void $listener
+     */
+    public function registerNameListener(\Closure $listener): void
+    {
+        $this->nameListener = $listener;
     }
 
     /**

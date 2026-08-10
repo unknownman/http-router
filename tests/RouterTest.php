@@ -86,4 +86,60 @@ final class RouterTest extends TestCase
 
         $this->assertSame('Ali', $response->getContent());
     }
+
+    public function testDynamicRouteWithSingleParameter(): void
+    {
+        $router = new Router();
+        $router->get('/users/{id}', fn (Request $request, string $id): string => sprintf('User %s', $id));
+
+        $response = $router->dispatch(new Request('GET', '/users/42'));
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame('User 42', $response->getContent());
+    }
+
+    public function testDynamicRouteWithMultipleParameters(): void
+    {
+        $router = new Router();
+        $router->get(
+            '/posts/{slug}/comments/{id}',
+            fn (Request $request, string $slug, string $id): string => sprintf('%s comment %s', $slug, $id)
+        );
+
+        $response = $router->dispatch(new Request('GET', '/posts/my-post/comments/7'));
+
+        $this->assertSame('my-post comment 7', $response->getContent());
+    }
+
+    public function testDynamicRouteIgnoresQueryString(): void
+    {
+        $router = new Router();
+        $router->get('/users/{id}', fn (Request $request, string $id): string => sprintf('User %s', $id));
+
+        $response = $router->dispatch(new Request('GET', '/users/42?page=2'));
+
+        $this->assertSame('User 42', $response->getContent());
+    }
+
+    public function testStaticRouteTakesPrecedenceOverDynamicRoute(): void
+    {
+        $router = new Router();
+        $router->get('/users/{id}', fn (Request $request, string $id): string => sprintf('User %s', $id));
+        $router->get('/users/me', fn (Request $request): string => 'Me');
+
+        $response = $router->dispatch(new Request('GET', '/users/me'));
+
+        $this->assertSame('Me', $response->getContent());
+    }
+
+    public function testDynamicRouteMismatchReturns404(): void
+    {
+        $router = new Router();
+        $router->get('/users/{id}', fn (Request $request, string $id): string => 'User');
+
+        $response = $router->dispatch(new Request('GET', '/other/42'));
+
+        $this->assertSame(404, $response->getStatusCode());
+        $this->assertSame('404 Not Found', $response->getContent());
+    }
 }

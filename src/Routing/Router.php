@@ -7,6 +7,8 @@ namespace App\Routing;
 use App\Http\MiddlewareInterface;
 use App\Http\Request;
 use App\Http\Response;
+use App\Routing\Exceptions\MethodNotAllowedException;
+use App\Routing\Exceptions\RouteNotFoundException;
 use InvalidArgumentException;
 use ReflectionClass;
 
@@ -52,7 +54,39 @@ class Router
             }
         }
 
-        return new Response(404, [], '404 Not Found');
+        $allowedMethods = $this->resolveAllowedMethods($path);
+
+        if ($allowedMethods !== []) {
+            throw new MethodNotAllowedException($path, $allowedMethods);
+        }
+
+        throw new RouteNotFoundException($path);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function resolveAllowedMethods(string $path): array
+    {
+        $allowed = [];
+
+        foreach ($this->staticRoutes as $method => $routes) {
+            if (isset($routes[$path])) {
+                $allowed[] = $method;
+            }
+        }
+
+        foreach ($this->dynamicRoutes as $method => $routes) {
+            foreach ($routes as $route) {
+                if (preg_match($route['pattern'], $path) === 1) {
+                    $allowed[] = $method;
+
+                    break;
+                }
+            }
+        }
+
+        return array_values(array_unique($allowed));
     }
 
     private function addRoute(string $method, string $path, array|callable $handler): Route

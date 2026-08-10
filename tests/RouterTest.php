@@ -6,6 +6,8 @@ namespace App\Tests;
 
 use App\Http\Request;
 use App\Http\Response;
+use App\Routing\Exceptions\MethodNotAllowedException;
+use App\Routing\Exceptions\RouteNotFoundException;
 use App\Routing\Router;
 use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
@@ -56,26 +58,52 @@ final class RouterTest extends TestCase
         $this->assertSame('Users', $response->getContent());
     }
 
-    public function testMethodMismatchReturns404(): void
+    public function testDispatchThrowsMethodNotAllowedOnMethodMismatch(): void
     {
         $router = new Router();
         $router->get('/users', fn (): string => 'Users');
 
-        $response = $router->dispatch(new Request('POST', '/users'));
+        $this->expectException(MethodNotAllowedException::class);
+        $this->expectExceptionMessage('Method not allowed for route "/users". Allowed methods: GET.');
 
-        $this->assertSame(404, $response->getStatusCode());
-        $this->assertSame('404 Not Found', $response->getContent());
+        $router->dispatch(new Request('POST', '/users'));
     }
 
-    public function testUnknownPathReturns404(): void
+    public function testDispatchThrowsMethodNotAllowedWithAllowedMethods(): void
+    {
+        $router = new Router();
+        $router->post('/users', fn (): string => 'Created');
+
+        try {
+            $router->dispatch(new Request('GET', '/users'));
+            $this->fail('Expected MethodNotAllowedException to be thrown.');
+        } catch (MethodNotAllowedException $exception) {
+            $this->assertSame(['POST'], $exception->getAllowedMethods());
+        }
+    }
+
+    public function testDispatchThrowsMethodNotAllowedForDynamicRoute(): void
+    {
+        $router = new Router();
+        $router->get('/users/{id}', fn (): string => 'User');
+
+        try {
+            $router->dispatch(new Request('POST', '/users/42'));
+            $this->fail('Expected MethodNotAllowedException to be thrown.');
+        } catch (MethodNotAllowedException $exception) {
+            $this->assertSame(['GET'], $exception->getAllowedMethods());
+        }
+    }
+
+    public function testDispatchThrowsRouteNotFoundOnUnknownPath(): void
     {
         $router = new Router();
         $router->get('/users', fn (): string => 'Users');
 
-        $response = $router->dispatch(new Request('GET', '/unknown'));
+        $this->expectException(RouteNotFoundException::class);
+        $this->expectExceptionMessage('Route "/unknown" was not found.');
 
-        $this->assertSame(404, $response->getStatusCode());
-        $this->assertSame('404 Not Found', $response->getContent());
+        $router->dispatch(new Request('GET', '/unknown'));
     }
 
     public function testHandlerReceivesTheRequest(): void
@@ -133,15 +161,14 @@ final class RouterTest extends TestCase
         $this->assertSame('Me', $response->getContent());
     }
 
-    public function testDynamicRouteMismatchReturns404(): void
+    public function testDynamicRouteMismatchThrowsRouteNotFound(): void
     {
         $router = new Router();
         $router->get('/users/{id}', fn (Request $request, string $id): string => 'User');
 
-        $response = $router->dispatch(new Request('GET', '/other/42'));
+        $this->expectException(RouteNotFoundException::class);
 
-        $this->assertSame(404, $response->getStatusCode());
-        $this->assertSame('404 Not Found', $response->getContent());
+        $router->dispatch(new Request('GET', '/other/42'));
     }
 
     public function testControllerArrayHandlerWithDynamicParameters(): void

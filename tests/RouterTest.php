@@ -7,6 +7,7 @@ namespace App\Tests;
 use App\Http\Request;
 use App\Http\Response;
 use App\Routing\Router;
+use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 
 final class RouterTest extends TestCase
@@ -141,5 +142,38 @@ final class RouterTest extends TestCase
 
         $this->assertSame(404, $response->getStatusCode());
         $this->assertSame('404 Not Found', $response->getContent());
+    }
+
+    public function testControllerArrayHandlerWithDynamicParameters(): void
+    {
+        $router = new Router();
+        $router->get('/users/{id}', [UserController::class, 'show']);
+
+        $response = $router->dispatch(new Request('GET', '/users/42'));
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame('User 42', $response->getContent());
+    }
+
+    public function testControllerArrayHandlerThrowsWhenClassDoesNotExist(): void
+    {
+        $router = new Router();
+        $router->get('/users/{id}', ['App\Tests\MissingController', 'show']);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Controller class "App\Tests\MissingController" does not exist.');
+
+        $router->dispatch(new Request('GET', '/users/42'));
+    }
+
+    public function testControllerArrayHandlerThrowsWhenMethodDoesNotExist(): void
+    {
+        $router = new Router();
+        $router->get('/users/{id}', [UserController::class, 'missing']);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Method "missing" does not exist on controller "App\Tests\UserController".');
+
+        $router->dispatch(new Request('GET', '/users/42'));
     }
 }
